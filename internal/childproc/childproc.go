@@ -19,11 +19,14 @@ import (
 var ErrShutdown = errors.New("application is quitting")
 
 // entry is one started process; done closes once Wait has reaped it.
-// record is the file naming it, if any.
+// reaping is set before Wait reaps it: from then on its PID, and so its
+// group ID, may be given to another process. record is the file naming it,
+// if any.
 type entry struct {
-	cmd    *exec.Cmd
-	done   chan struct{}
-	record string
+	cmd     *exec.Cmd
+	done    chan struct{}
+	reaping bool
+	record  string
 }
 
 var (
@@ -91,18 +94,23 @@ func WithPWD(env []string, dir string) []string {
 
 // Wait reaps cmd and cleans up its remaining group before untracking it.
 // An agent can exit without Close ever being called (for example, after a
-// crash); its tools must not disappear from shutdown tracking with it.
+// crash); its tools must not disappear from shutdown tracking with it. The
+// group is ended before the leader is reaped, while the leader's zombie
+// keeps the group ID from being reused.
 func Wait(cmd *exec.Cmd) error {
-	err := cmd.Wait()
 	mu.Lock()
 	e := live[cmd]
-	if e != nil {
-		close(e.done)
-	}
 	mu.Unlock()
 	if e != nil {
-		terminate(cmd, e.done, time.Second)
+		endExited(e)
 		mu.Lock()
+		e.reaping = true
+		mu.Unlock()
+	}
+	err := cmd.Wait()
+	if e != nil {
+		mu.Lock()
+		close(e.done)
 		delete(live, cmd)
 		path := e.record
 		mu.Unlock()
@@ -114,23 +122,17 @@ func Wait(cmd *exec.Cmd) error {
 }
 
 // Terminate stops cmd's process group: it asks every member to exit, then
-// kills the group after grace. It also stops descendants left behind by a
-// leader that has already exited. It returns once the leader is reaped, or
+// kills the group after grace. It returns once the leader is reaped, or
 // shortly after the kill if a process outside the group holds its output.
+// It does nothing once Wait has reaped cmd, which has then ended the group
+// already, since cmd's PID may by now name an unrelated process.
 func Terminate(cmd *exec.Cmd, grace time.Duration) {
-	if cmd.Process == nil {
-		return
-	}
 	mu.Lock()
 	e := live[cmd]
 	mu.Unlock()
-	done := make(chan struct{})
 	if e != nil {
-		done = e.done
-	} else {
-		close(done)
+		terminate(e, grace)
 	}
-	terminate(cmd, done, grace)
 }
 
 // Shutdown refuses later starts and terminates every tracked process group

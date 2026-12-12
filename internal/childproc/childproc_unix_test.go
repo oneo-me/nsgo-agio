@@ -106,6 +106,77 @@ func TestWaitCleansUpAfterExitedLeader(t *testing.T) {
 	}
 }
 
+func TestWaitEndsGroupBeforeReaping(t *testing.T) {
+	// The background child holds the output, so reaping first would wait on
+	// it for a minute.
+	cmd := exec.Command("/bin/sh", "-c", "sleep 60 & echo $!")
+	var out strings.Builder
+	cmd.Stdout = &out
+	if err := Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- Wait(cmd) }()
+	select {
+	case <-waited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Wait reaped the leader before ending its group")
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gone(pid) {
+		t.Fatalf("descendant %d survived", pid)
+	}
+}
+
+func TestWaitReturnsPromptlyWithoutDescendants(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := Wait(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Wait took %v", elapsed)
+	}
+}
+
+func TestTerminateLeavesAReusedPIDAlone(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := Wait(cmd); err != nil {
+		t.Fatal(err)
+	}
+	other := exec.Command("/bin/sleep", "60")
+	other.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		other.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		other.Process.Kill()
+		<-exited
+	})
+	// The kernel gave the reaped command's PID to another group's leader.
+	cmd.Process.Pid = other.Process.Pid
+	Terminate(cmd, 100*time.Millisecond)
+	select {
+	case <-exited:
+		t.Fatal("another group was signalled")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
 func TestShutdownTerminatesAndRefuses(t *testing.T) {
 	t.Cleanup(func() {
 		mu.Lock()
@@ -227,5 +298,59 @@ func TestRecordSparesLiveOwnersAndReusedPIDs(t *testing.T) {
 	}
 	if _, err := os.Stat(reused); !os.IsNotExist(err) {
 		t.Fatalf("a stale record was kept: %v", err)
+	}
+}
+
+func TestRecordKeepsRecordsItCannotLookUp(t *testing.T) {
+	dir := recordIn(t)
+	mu.Lock()
+	recordDir = ""
+	mu.Unlock()
+	s := startShell(t, "sleep 60 >/dev/null & echo $!; wait")
+	leader := s.cmd.Process.Pid
+	start, err := startTime(leader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := os.Getppid()
+	unreadable := map[int]bool{}
+	startTime = func(pid int) (string, error) {
+		if unreadable[pid] {
+			return "", errors.New("ps did not start")
+		}
+		return processStart(pid)
+	}
+	t.Cleanup(func() { startTime = processStart })
+	check := func(r record) string {
+		t.Helper()
+		path := writeTestRecord(t, dir, r)
+		if err := Record(dir); err != nil {
+			t.Fatal(err)
+		}
+		if !alive(s.pid) {
+			t.Fatal("a group was ended without looking up its processes")
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("the record was removed: %v", err)
+		}
+		return path
+	}
+	unreadable[leader] = true
+	check(record{PID: leader, Start: start, Owner: 1 << 30, OwnerStart: "gone"})
+	delete(unreadable, leader)
+	unreadable[parent] = true
+	check(record{PID: leader, Start: start, Owner: parent, OwnerStart: "unknown"})
+	// The next start, able to look them up, ends the group.
+	delete(unreadable, parent)
+	path := writeTestRecord(t, dir, record{PID: leader, Start: start, Owner: 1 << 30, OwnerStart: "gone"})
+	if err := Record(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !gone(s.pid) {
+		t.Fatalf("descendant %d survived", s.pid)
+	}
+	<-s.exited
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("record kept: %v", err)
 	}
 }

@@ -33,13 +33,21 @@ func startTime(pid int) (string, error) {
 	return strconv.FormatInt(created.Nanoseconds(), 10), nil
 }
 
-// endGroup ends the tree rooted at pid if it is the process recorded.
-// Windows has no groups, so a tree whose root has exited is not found.
-func endGroup(pid int, start string, grace time.Duration) {
+// ownerAlive reports whether pid is still the process started at start.
+func ownerAlive(pid int, start string) bool {
+	s, err := startTime(pid)
+	return err == nil && s == start
+}
+
+// endGroup ends the tree rooted at pid if it is the process recorded, and
+// reports that its record is done with. Windows has no groups, so a tree
+// whose root has exited is not found.
+func endGroup(pid int, start string, grace time.Duration) bool {
 	if s, err := startTime(pid); err != nil || s != start {
-		return
+		return true
 	}
 	kill := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
 	HideConsole(kill)
 	kill.Run()
+	return true
 }

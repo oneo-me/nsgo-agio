@@ -2,6 +2,7 @@ package childproc
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +14,10 @@ import (
 // orphanGrace is how long a group left by an earlier process may take to
 // exit after being asked.
 const orphanGrace = time.Second
+
+// errNoProcess reports that a process clearly does not exist, as opposed to
+// its start time being unreadable.
+var errNoProcess = errors.New("no such process")
 
 // record names a started group, and the process that started it. Start
 // times tell a live process from a later one given the same PID.
@@ -33,8 +38,9 @@ var (
 // groups recorded. Before that it terminates the groups recorded in dir by
 // a process that is gone, or by this one, and returns once they have exited:
 // a later run must not resume a session its predecessor's agent still
-// writes. Groups of another live process sharing dir are left alone. A
-// process records into the directory it gave last.
+// writes. Groups of another live process sharing dir are left alone, and so
+// are records whose processes cannot be looked up now. A process records
+// into the directory it gave last.
 func Record(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -60,14 +66,13 @@ func Record(dir string) error {
 			os.Remove(path)
 			continue
 		}
-		if r.Owner != me.Owner || r.OwnerStart != me.OwnerStart {
-			if s, err := startTime(r.Owner); err == nil && s == r.OwnerStart {
-				continue
-			}
+		if (r.Owner != me.Owner || r.OwnerStart != me.OwnerStart) && ownerAlive(r.Owner, r.OwnerStart) {
+			continue
 		}
 		wg.Go(func() {
-			endGroup(r.PID, r.Start, orphanGrace)
-			os.Remove(path)
+			if endGroup(r.PID, r.Start, orphanGrace) {
+				os.Remove(path)
+			}
 		})
 	}
 	wg.Wait()

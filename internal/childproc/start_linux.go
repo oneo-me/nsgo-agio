@@ -2,14 +2,19 @@ package childproc
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
-// startTime is when pid started, in clock ticks since boot.
-func startTime(pid int) (string, error) {
+// processStart is when pid started, in clock ticks since boot.
+func processStart(pid int) (string, error) {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return "", errNoProcess
+	}
 	if err != nil {
 		return "", err
 	}

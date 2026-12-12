@@ -19,32 +19,61 @@ func setGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-// terminate signals the group whose ID is the leader's PID. The ID stays
-// reserved while any member is alive, so signals reach only that group; once
-// it is empty the kernel reports ESRCH.
-func terminate(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
-	pgid := cmd.Process.Pid
-	if syscall.Kill(-pgid, syscall.SIGTERM) != nil {
-		reaped(done)
+// terminate signals the group whose ID is the leader's PID, until Wait
+// begins reaping the leader; Wait ends what is left of the group first.
+func terminate(e *entry, grace time.Duration) {
+	if !signal(e, syscall.SIGTERM) {
+		reaped(e.done)
 		return
 	}
-	deadline := time.After(grace)
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-deadline:
-			syscall.Kill(-pgid, syscall.SIGKILL)
-			reaped(done)
-			return
-		case <-tick.C:
-		}
-		select {
-		case <-done:
-			if syscall.Kill(-pgid, 0) != nil {
-				return
-			}
-		default:
-		}
+	select {
+	case <-e.done:
+		return
+	case <-time.After(grace):
 	}
+	signal(e, syscall.SIGKILL)
+	reaped(e.done)
+}
+
+// signal sends sig to e's group while its leader is unreaped: the leader,
+// even as a zombie, keeps the group ID from being given to another group.
+func signal(e *entry, sig syscall.Signal) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return !e.reaping && syscall.Kill(-e.cmd.Process.Pid, sig) == nil
+}
+
+// endExited waits for e's leader to exit without reaping it, then ends the
+// rest of its group. If the leader cannot be waited for this way, the group
+// is left alone rather than signalled after its ID may have been reused.
+func endExited(e *entry) {
+	pgid := e.cmd.Process.Pid
+	if waitExit(pgid) == nil {
+		stop(pgid, time.Second)
+	}
+}
+
+// stop asks the live members of group pgid to exit, and kills the group if
+// any remain after grace. Callers make sure pgid is still the group meant.
+func stop(pgid int, grace time.Duration) {
+	if !groupLive(pgid) || syscall.Kill(-pgid, syscall.SIGTERM) != nil {
+		return
+	}
+	if groupGone(pgid, grace) {
+		return
+	}
+	syscall.Kill(-pgid, syscall.SIGKILL)
+	groupGone(pgid, time.Second)
+}
+
+// groupGone waits up to d for the group to have no live member.
+func groupGone(pgid int, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if !groupLive(pgid) {
+			return true
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return false
 }

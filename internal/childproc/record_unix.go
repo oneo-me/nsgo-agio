@@ -3,35 +3,38 @@
 package childproc
 
 import (
-	"syscall"
+	"errors"
 	"time"
 )
 
-// endGroup terminates the group led by pid unless pid now names a process
-// started at another time. A group whose leader has exited keeps its ID, and
-// no new process can take that ID while the group lives.
-func endGroup(pid int, start string, grace time.Duration) {
-	if s, err := startTime(pid); err == nil && s != start {
-		return
+// startTime is when pid started, or errNoProcess if it does not exist. Tests
+// replace it to make a lookup fail.
+var startTime = processStart
+
+// ownerAlive reports whether pid may still be the process started at start.
+// An owner that cannot be looked up counts as alive, so its groups are
+// left for a later start.
+func ownerAlive(pid int, start string) bool {
+	s, err := startTime(pid)
+	if err != nil {
+		return !errors.Is(err, errNoProcess)
 	}
-	if syscall.Kill(-pid, syscall.SIGTERM) != nil {
-		return
-	}
-	if groupGone(pid, grace) {
-		return
-	}
-	syscall.Kill(-pid, syscall.SIGKILL)
-	groupGone(pid, time.Second)
+	return s == start
 }
 
-// groupGone waits up to d for the group to be empty.
-func groupGone(pgid int, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if syscall.Kill(-pgid, 0) != nil {
-			return true
-		}
-		time.Sleep(25 * time.Millisecond)
+// endGroup terminates the group led by pid unless pid now names a process
+// started at another time, and reports whether the record is done with. A
+// group whose leader has exited keeps its ID, and no new process can take
+// that ID while the group lives. When pid cannot be looked up, nothing is
+// signalled and the record is kept for a later start.
+func endGroup(pid int, start string, grace time.Duration) bool {
+	s, err := startTime(pid)
+	switch {
+	case err == nil && s != start:
+		return true
+	case err != nil && !errors.Is(err, errNoProcess):
+		return false
 	}
-	return false
+	stop(pid, grace)
+	return true
 }
