@@ -30,7 +30,8 @@ func setGroup(*exec.Cmd) {}
 // terminate ends the process tree; Windows has no graceful signal for
 // console processes started without a console, and a tree can no longer be
 // found once its root has exited.
-func terminate(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
+func terminate(e *entry, grace time.Duration) {
+	cmd, done := e.cmd, e.done
 	select {
 	case <-done:
 		return
@@ -46,3 +47,7 @@ func terminate(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
 		reaped(done)
 	}
 }
+
+// endExited does nothing: without groups, the tree of a root that has
+// exited cannot be found.
+func endExited(*entry) {}
